@@ -1,6 +1,6 @@
 # Van Allen Belt Electron Flux Modelling
 
-LSTM-based models for predicting relativistic electron flux in the Van Allen radiation belts. Accompanying code and trained checkpoints for the manuscript submitted to *Space Weather*.
+LSTM-based models for predicting medium energy electron flux in the Van Allen radiation belts. Accompanying code and trained checkpoints for the manuscript submitted to *Space Weather*.
 
 ## Overview
 
