@@ -32,8 +32,8 @@ def load_data(args: Config):
 
     columns_to_keep.extend(positional_features)
 
-    for prefix in time_series_prefixes:
-        columns_to_keep.append(f"{prefix}_t_0")
+    columns_to_keep.extend(time_series_prefixes)
+    columns_to_keep.extend(args.channel_data.get('gap_features', []))
 
     X_train_selected = X_train[columns_to_keep]
     X_val_selected = X_val[columns_to_keep]
@@ -49,9 +49,12 @@ def load_data(args: Config):
 
 
 class LazySequenceDataset(Dataset):
-    def __init__(self, X_df, y_df, seq_length, convert_to_numpy=True, is_train=True):
+    def __init__(self, X_df, y_df, seq_length, convert_to_numpy=True, is_train=True, sampling_minutes=5):
         self.seq_length = seq_length
         self.is_train = is_train
+        if sampling_minutes < 5 or sampling_minutes % 5 != 0:
+            raise ValueError("sampling_minutes must be a positive multiple of 5")
+        self.sample_step = sampling_minutes // 5
         
         X_data = X_df
         y_data = y_df
@@ -68,23 +71,25 @@ class LazySequenceDataset(Dataset):
             
             self.use_numpy = True
 
-            self.X_a_data = X_data[X_data['spacecraft'] == 'A'].drop(columns=['spacecraft'])
-            self.X_b_data = X_data[X_data['spacecraft'] == 'B'].drop(columns=['spacecraft'])
-            self.y_a_data = y_data[X_data['spacecraft'] == 'A']
-            self.y_b_data = y_data[X_data['spacecraft'] == 'B']
+            required_points = self.seq_length * self.sample_step
+            self.blocks = []
+            for spacecraft in ('A', 'B'):
+                spacecraft_mask = X_data['spacecraft'] == spacecraft
+                spacecraft_X = X_data.loc[spacecraft_mask].drop(columns=['spacecraft'])
+                spacecraft_y = y_data[spacecraft_mask]
+                block_X = spacecraft_X.to_numpy(np.float32)
+                block_y = spacecraft_y.astype(np.float32)
+                valid_starts = [
+                    start_index
+                    for start_index in range(max(0, len(block_X) - required_points))
+                    if np.isfinite(block_y[start_index + required_points - self.sample_step])
+                ]
+                if valid_starts:
+                    self.blocks.append((block_X, block_y, valid_starts))
 
-            self.X_a_data = self.X_a_data.values.astype(np.float32)
-            self.X_b_data = self.X_b_data.values.astype(np.float32)
+            self.total_valid_seqs = sum(len(block[2]) for block in self.blocks)
 
-            self.len_a = len(self.X_a_data)
-            self.len_b = len(self.X_b_data)
-            
-            self.valid_seqs_a = max(0, self.len_a - self.seq_length)
-            self.valid_seqs_b = max(0, self.len_b - self.seq_length)
-            self.total_valid_seqs = self.valid_seqs_a + self.valid_seqs_b
-
-            print(f"Probe A data length: {self.len_a}, Probe B data length: {self.len_b}")
-            print(f"Valid sequences - A: {self.valid_seqs_a}, B: {self.valid_seqs_b}, Total: {self.total_valid_seqs}")
+            print(f"Valid blocks: {len(self.blocks)}, Total valid sequences: {self.total_valid_seqs}")
         else:
             raise Exception("non numpy dataset not allowed")
         
@@ -92,14 +97,14 @@ class LazySequenceDataset(Dataset):
         return self.total_valid_seqs
     
     def __getitem__(self, idx):
-        if idx < self.valid_seqs_a:
-            start = idx
-            x = self.X_a_data[start:start + self.seq_length]
-            y = self.y_a_data[start + self.seq_length]
-        else:
-            start = idx - self.valid_seqs_a
-            x = self.X_b_data[start:start + self.seq_length]
-            y = self.y_b_data[start + self.seq_length]
+        for block_X, block_y, valid_starts in self.blocks:
+            if idx < len(valid_starts):
+                start = valid_starts[idx]
+                end = start + self.seq_length * self.sample_step
+                x = block_X[start:end:self.sample_step]
+                y = block_y[end - self.sample_step]
+                break
+            idx -= len(valid_starts)
         
         return torch.from_numpy(x.copy()), torch.tensor(y, dtype=torch.float32)
     
@@ -119,7 +124,8 @@ def get_dataloader(args: Config, name, X, y, create_sequence=True):
         X = X.iloc[:20000]
         y = y.iloc[:20000]
 
-    dataset = LazySequenceDataset(X, y, SEQ_LENGTH, is_train=is_train)
+    sampling_minutes = args.channel_data.get('resolution_minutes', 5)
+    dataset = LazySequenceDataset(X, y, SEQ_LENGTH, is_train=is_train, sampling_minutes=sampling_minutes)
     if not is_train and getattr(args, 'run_seed', None) is not None:
         total = len(dataset)
         indices = np.arange(total)
@@ -142,29 +148,30 @@ def get_dataloader(args: Config, name, X, y, create_sequence=True):
     return loader
 
 
-def load_storm_evaluation_data(args: Config):
-    print(f"Loading storm evaluation data for channel {args.channel} - {args.channel_name}")
+def load_evaluation_data(args: Config, split, prediction_start, prediction_end):
+    print(f"Loading {split} evaluation data for channel {args.channel} - {args.channel_name}")
     
     extract_dir = f"{args.data_dir}/{args.channel}"
-    X_test = load_pickle(os.path.join(extract_dir, 'X_test_storm_norm.pkl'))
-    y_test = load_pickle(os.path.join(extract_dir, 'y_test_storm.pkl'))
+    X_test = load_pickle(os.path.join(extract_dir, f'X_test_{split}_norm.pkl'))
+    y_test = load_pickle(os.path.join(extract_dir, f'y_test_{split}.pkl'))
     
     positional_features = args.channel_data['positional_features']
     time_series_prefixes = args.channel_data['time_series_features']
     
     columns_to_keep = ['spacecraft']
     columns_to_keep.extend(positional_features)
-    for prefix in time_series_prefixes:
-        columns_to_keep.append(f"{prefix}_t_0")
+    columns_to_keep.extend(time_series_prefixes)
+    columns_to_keep.extend(args.channel_data.get('gap_features', []))
     
     feature_columns = [c for c in columns_to_keep if c != 'spacecraft']
     
     X_selected = X_test[columns_to_keep].copy()
     
     if not isinstance(X_selected.index, pd.DatetimeIndex):
-        raise ValueError("X_test must have a DatetimeIndex for storm period filtering")
+        raise ValueError("X_test must have a DatetimeIndex for evaluation filtering")
     
     seq_len = args.seq_length
+    sample_step = args.channel_data.get('resolution_minutes', 5) // 5
     
     mask_a = X_selected['spacecraft'] == 'A'
     mask_b = X_selected['spacecraft'] == 'B'
@@ -179,19 +186,35 @@ def load_storm_evaluation_data(args: Config):
     
     def process_spacecraft(X_sc, y_sc, spacecraft_name):
         X_np = X_sc[feature_columns].to_numpy(np.float32)
+        y_np = y_sc.to_numpy(np.float32)
+        timestamps_np = X_sc.index.to_numpy()
         
-        if len(X_np) <= seq_len:
+        required_points = seq_len * sample_step
+        if len(X_np) <= required_points:
             print(f"  Warning: {spacecraft_name} has insufficient data for sequences")
             return None, None, None
         
-        seqs = [X_np[i:i+seq_len] for i in range(len(X_np) - seq_len)]
-        X_seq = np.stack(seqs)
-        
-        y_vals = y_sc.iloc[seq_len:].values.astype(np.float32)
-        timestamps = X_sc.index[seq_len:]
-        
-        print(f"  {spacecraft_name}: {len(seqs)} sequences")
-        
+        sequences = []
+        targets = []
+        target_timestamps = []
+        if len(X_np) > required_points:
+            target_offset = required_points - sample_step
+            valid_targets = np.isfinite(y_np[target_offset:])
+            for index in np.flatnonzero(valid_targets):
+                sequences.append(X_np[index:index + required_points:sample_step])
+            targets.extend(y_np[target_offset:][valid_targets])
+            target_timestamps.extend(timestamps_np[target_offset:][valid_targets])
+
+        if not sequences:
+            print(f"  Warning: {spacecraft_name} has no valid continuous sequences")
+            return None, None, None
+
+        X_seq = np.stack(sequences)
+        y_vals = np.asarray(targets, dtype=np.float32)
+        timestamps = pd.DatetimeIndex(target_timestamps)
+
+        print(f"  {spacecraft_name}: {len(sequences)} sequences")
+
         return X_seq, y_vals, timestamps
     
     X_seq_a, y_a_vals, ts_a = process_spacecraft(X_a, y_a, "Probe A")
@@ -216,20 +239,28 @@ def load_storm_evaluation_data(args: Config):
     y_values = np.concatenate(all_y, axis=0)
     timestamps = all_ts[0].append(all_ts[1]) if len(all_ts) > 1 else all_ts[0]
     
-    storm_start = pd.Timestamp("2017-02-25")
-    storm_end = pd.Timestamp("2017-03-25")
+    evaluation_start = pd.Timestamp(prediction_start, tz="UTC")
+    evaluation_end = pd.Timestamp(prediction_end, tz="UTC")
     
     if timestamps.tz is not None:
-        storm_start = storm_start.tz_localize(timestamps.tz)
-        storm_end = storm_end.tz_localize(timestamps.tz)
+        evaluation_start = evaluation_start.tz_convert(timestamps.tz)
+        evaluation_end = evaluation_end.tz_convert(timestamps.tz)
     
-    storm_mask = (timestamps >= storm_start) & (timestamps <= storm_end)
+    evaluation_mask = (timestamps >= evaluation_start) & (timestamps <= evaluation_end)
     
-    X_storm = X_sequences[storm_mask]
-    y_storm = y_values[storm_mask]
-    timestamps_storm = timestamps[storm_mask]
+    X_evaluation = X_sequences[evaluation_mask]
+    y_evaluation = y_values[evaluation_mask]
+    timestamps_evaluation = timestamps[evaluation_mask]
     
     print(f"Total sequences (with buffer): {len(X_sequences)}")
-    print(f"Storm period sequences (2017-02-25 to 2017-03-25): {len(X_storm)}")
+    print(f"{split} prediction sequences ({prediction_start} to {prediction_end}): {len(X_evaluation)}")
     
-    return X_storm, y_storm, timestamps_storm
+    return X_evaluation, y_evaluation, timestamps_evaluation
+
+
+def load_storm_evaluation_data(args: Config):
+    return load_evaluation_data(args, "storm", "2017-02-25", "2017-03-25 23:59:59")
+
+
+def load_oos_evaluation_data(args: Config):
+    return load_evaluation_data(args, "oos", "2018-04-01", "2019-03-31 23:59:59")

@@ -1,0 +1,21 @@
+{
+    "description": "ch14-tune-hs-sl64(4days)",
+    "data_dir": "dataset/preprocessed",
+    "save_checkpoint": false,
+    "checkpoint_dir": "checkpoints",
+    "load_from_checkpoint": -1,
+    "channel": 14,
+    "channel_name": "597kev",
+    "lr": 0.0001,
+    "max_epochs": 10,
+    "seq_length": 64,
+    "batch_size": 128,
+    "hidden_size": 512,
+    "grad_clip_norm": 1.0,
+    "seed": 42,
+    "run_seed": 3796429297,
+    "gpu": 2,
+    "tune": true,
+    "tune_param": "hidden_size",
+    "data_limit": false
+}

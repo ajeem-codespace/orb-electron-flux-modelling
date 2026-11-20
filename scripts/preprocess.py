@@ -1,161 +1,180 @@
 import argparse
-import py7zr
-import os
-import pickle as pkl
-import pandas as pd
+from pathlib import Path
+import sys
+
 import numpy as np
-import zipfile
+import pandas as pd
 
-channels = {
-    3: 'ch3_data',
-    11: 'ch11_data',
-    14: 'ch14_data',
-    'meta': 'ORIENT-M_model.zip'
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from common.config import CHANNEL_MAP
+DEFAULT_INPUT = PROJECT_ROOT / "dataset" / "master_dataset.pkl"
+DEFAULT_OUTPUT = PROJECT_ROOT / "dataset" / "preprocessed"
+
+POSITIONAL_FEATURES = [
+    "ED_R_OP77Q_intxt",
+    "ED_MLAT_OP77Q_intxt",
+    "ED_MLT_OP77Q_intxt_sin",
+    "ED_MLT_OP77Q_intxt_cos",
+]
+
+GAP_FEATURES = ["gap_minutes"]
+
+CHANNELS = {
+    3: ("54kev", "54keV", ["AE_INDEX", "flow_speed", "SYM_H", "Pressure"]),
+    11: ("235kev", "235keV", ["AL_INDEX", "flow_speed", "SYM_H", "Pressure"]),
+    14: ("597kev", "597keV", ["AL_INDEX", "SYM_H", "Pressure", "flow_speed"]),
+    16: ("909kev", "909keV", ["AL_INDEX", "SYM_H", "Pressure", "flow_speed"]),
 }
-ARCHIVE_DIR = 'dataset/raw'
-EXTRACT_DIR = 'dataset/extracted'
-output_dir = 'dataset/preprocessed'
 
-def extract(args):
+TRAIN_START = pd.Timestamp("2012-10-01", tz="UTC")
+TRAIN_END = pd.Timestamp("2016-12-31 23:59:59", tz="UTC")
+TRAIN_2_START = pd.Timestamp("2017-04-01", tz="UTC")
+TRAIN_2_END = pd.Timestamp("2017-07-31 23:59:59", tz="UTC")
+VAL_START = pd.Timestamp("2017-08-01", tz="UTC")
+VAL_END = pd.Timestamp("2018-01-31 23:59:59", tz="UTC")
+STORM_START = pd.Timestamp("2017-01-25", tz="UTC")
+STORM_END = pd.Timestamp("2017-03-25 23:59:59", tz="UTC")
+OOS_START = pd.Timestamp("2018-03-01", tz="UTC")
+OOS_END = pd.Timestamp("2019-04-01 23:59:59", tz="UTC")
 
-    if args.channel == -1:
-        
-        for key, value in channels.items():
-            print(f"Extracting {value} to {EXTRACT_DIR}")
-            
-            if key == 'meta':
-                with zipfile.ZipFile(f"{ARCHIVE_DIR}/{value}", 'r') as zip_ref:
-                    zip_ref.extractall(EXTRACT_DIR)
-                continue
-            with py7zr.SevenZipFile(f"{ARCHIVE_DIR}/{value}.7z", mode='r') as archive:
-                archive.extractall(path=f"{EXTRACT_DIR}")
+INTERPOLATION_COLUMNS = [
+    "ED_R_OP77Q_intxt",
+    "ED_MLAT_OP77Q_intxt",
+    "ED_MLT_OP77Q_intxt_sin",
+    "ED_MLT_OP77Q_intxt_cos",
+    "AE_INDEX",
+    "AL_INDEX",
+    "SYM_H",
+    "flow_speed",
+    "Pressure",
+]
 
-                
+def load_master_dataset(input_path):
+    df = pd.read_pickle(input_path)
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError(f"Expected a DataFrame, got {type(df).__name__}")
 
-def label_spacecraft(df, time_col='unix_time'):
-    t = df[time_col].astype(float).values
-    diffs = np.diff(t)
-    neg_jumps = np.where(diffs < 0)[0]
+    required = {
+        "datetime", "spacecraft", "ED_R_OP77Q_intxt",
+        "ED_MLAT_OP77Q_intxt", "ED_MLT_OP77Q_intxt",
+    }
+    missing = sorted(required - set(df.columns))
+    if missing:
+        raise ValueError(f"Master dataset is missing columns: {missing}")
 
     df = df.copy()
-    if len(neg_jumps) > 0:
-        split_idx = neg_jumps[0] + 1
-        df.loc[:split_idx-1, 'spacecraft'] = 'A'
-        df.loc[split_idx:, 'spacecraft'] = 'B'
-        print(f"A→B transition at index {split_idx}")
-    else:
-        df['spacecraft'] = 'A'
-        print("No A→B transition found (all labeled 'A')")
-    return df
-                
-def preprocess(args):
-    for key, value in channels.items():
-        
-        if key == 'meta':
-            continue
-            
-        print(f"Preprocessing {value}.pkl")
-        df = pd.read_pickle(f"{EXTRACT_DIR}/{value}.pkl")
+    df["datetime"] = pd.to_datetime(df["datetime"], utc=True, errors="raise")
+    radians = 2 * np.pi * df["ED_MLT_OP77Q_intxt"] / 24.0
+    df["ED_MLT_OP77Q_intxt_sin"] = np.sin(radians)
+    df["ED_MLT_OP77Q_intxt_cos"] = np.cos(radians)
+    return df.set_index("datetime").sort_values(["spacecraft", "datetime"])
 
 
-        is_index_sorted = df.index.is_monotonic_increasing
-        print(f"Is index increasing? {is_index_sorted}")
+def interpolate_short_gaps(df, limit=2):
+    if limit <= 0:
+        return df
 
-        df['datetime'] = pd.to_datetime(df['unix_time'], unit='s')
+    parts = []
+    columns = [column for column in INTERPOLATION_COLUMNS if column in df.columns]
+    for spacecraft, group in df.groupby("spacecraft"):
+        group = group.drop(columns=["spacecraft"]).sort_index()
+        group = group.resample("5min").asfreq()
+        group[columns] = group[columns].ffill(
+            limit=limit, limit_area="inside"
+        )
+        group["spacecraft"] = spacecraft
+        parts.append(group)
 
-        df = label_spacecraft(df, time_col='unix_time')
-
-        df.set_index('datetime', inplace=True)
-        df.sort_index(inplace=True)
-        df['target'] = np.log10(df['eflux'] + 1)
-        y = df['target']
-        positional_cols = [
-            'ED_R_OP77Q_intxt',
-            'ED_MLAT_OP77Q_intxt',
-            'ED_MLT_OP77Q_intxt_sin',
-            'ED_MLT_OP77Q_intxt_cos'
-        ]
-        driver_cols = [col for col in df.columns if '_t_' in col]
-        
-        feature_cols = positional_cols + driver_cols
-        X = df[feature_cols]
-        
-        spacecraft = df['spacecraft']
-        
-        full_data = pd.concat([X, spacecraft, y], axis=1)
-        full_data.dropna(inplace=True)
+    return pd.concat(parts).sort_index()
 
 
-        y = full_data['target']
-        spacecraft = full_data['spacecraft']
-        X = full_data.drop(columns=['target', 'spacecraft'])
-        
-        train_end_date = '2016-11-30'
-        val_start_date = '2016-12-01'
-        val_end_date = '2017-01-24'
-        storm_start_date = '2017-01-25'
-        storm_end_date = '2017-03-25'
-        
-        X_train = X.loc[:train_end_date]
-        y_train = y.loc[:train_end_date]
-        spacecraft_train = spacecraft.loc[:train_end_date]
-        
-        X_val = X.loc[val_start_date:val_end_date]
-        y_val = y.loc[val_start_date:val_end_date]
-        spacecraft_val = spacecraft.loc[val_start_date:val_end_date]
-        
-        X_test_storm = X.loc[storm_start_date:storm_end_date]
-        y_test_storm = y.loc[storm_start_date:storm_end_date]
-        spacecraft_test = spacecraft.loc[storm_start_date:storm_end_date]
-        
-        print(f"Training set size:   {len(X_train)} samples")
-        print(f"Validation set size: {len(X_val)} samples")
-        print(f"Storm test set size: {len(X_test_storm)} samples")
-        
-        
-        avg_file = f'{EXTRACT_DIR}/ORIENT-M_model/mageis_{value.split("_")[0]}_input_avg.npy'
-        std_file = f'{EXTRACT_DIR}/ORIENT-M_model/mageis_{value.split("_")[0]}_input_std.npy'
+def prepare_channel(df, channel, output_dir):
+    channel_name, target_column, driver_columns = CHANNELS[channel]
+    base_feature_columns = POSITIONAL_FEATURES + driver_columns
+    required = base_feature_columns + [target_column, "spacecraft"]
+    missing = sorted(set(required) - set(df.columns))
+    if missing:
+        raise ValueError(f"Channel {channel} is missing columns: {missing}")
 
-        avg = np.load(avg_file)
-        std = np.load(std_file)
+    usable = df.dropna(subset=base_feature_columns + ["spacecraft"])
 
-        X_train_norm = (X_train - avg) / std
-        X_val_norm = (X_val - avg) / std
-        X_test_storm_norm = (X_test_storm - avg) / std
-        
-        X_train_norm['spacecraft'] = spacecraft_train
-        X_val_norm['spacecraft'] = spacecraft_val
-        X_test_storm_norm['spacecraft'] = spacecraft_test
-        
-        
-        os.makedirs(f"{output_dir}/{key}", exist_ok=True)
-        
-        X_train_norm.to_pickle(os.path.join(f"{output_dir}/{key}", 'X_train_norm.pkl'))
-        X_val_norm.to_pickle(os.path.join(f"{output_dir}/{key}", 'X_val_norm.pkl'))
-        X_test_storm_norm.to_pickle(os.path.join(f"{output_dir}/{key}", 'X_test_storm_norm.pkl'))
+    resolution_min = CHANNEL_MAP[channel]["resolution_minutes"]
+    sample_step = resolution_min // 5
 
-        y_train.to_pickle(os.path.join(f"{output_dir}/{key}", 'y_train.pkl'))
-        y_val.to_pickle(os.path.join(f"{output_dir}/{key}", 'y_val.pkl'))
-        y_test_storm.to_pickle(os.path.join(f"{output_dir}/{key}", 'y_test_storm.pkl'))
-        
+    sc_parts = []
+    for spacecraft, sc_group in usable.groupby("spacecraft"):
+        sc_group = sc_group.sort_index().copy()
+        timestamps = pd.Series(sc_group.index, index=sc_group.index)
+        shifted_timestamps = timestamps.shift(sample_step)
+        gap = (timestamps - shifted_timestamps).dt.total_seconds() / 60
+        sc_group["gap_minutes"] = gap.fillna(float(resolution_min))
+        sc_parts.append(sc_group)
+
+    usable = pd.concat(sc_parts).sort_index()
+
+    feature_columns = base_feature_columns + GAP_FEATURES
+    features = usable[feature_columns].astype(np.float64)
+    target = np.log10(usable[target_column] + 1)
+    spacecraft = usable["spacecraft"]
+
+    masks = {
+        "train": ((features.index >= TRAIN_START) & (features.index <= TRAIN_END)) |
+                 ((features.index >= TRAIN_2_START) & (features.index <= TRAIN_2_END)),
+        "val": (features.index >= VAL_START) & (features.index <= VAL_END),
+        "storm": (features.index >= STORM_START) & (features.index <= STORM_END),
+        "oos": (features.index >= OOS_START) & (features.index <= OOS_END),
+    }
+    mean = features.loc[masks["train"]].mean()
+    std = features.loc[masks["train"]].std().replace(0, 1)
+    channel_dir = Path(output_dir) / str(channel)
+    channel_dir.mkdir(parents=True, exist_ok=True)
+
+    filenames = {
+        "train": ("X_train_norm.pkl", "y_train.pkl"),
+        "val": ("X_val_norm.pkl", "y_val.pkl"),
+        "storm": ("X_test_storm_norm.pkl", "y_test_storm.pkl"),
+        "oos": ("X_test_oos_norm.pkl", "y_test_oos.pkl"),
+    }
+    for split_name, mask in masks.items():
+        normalized = (features.loc[mask] - mean) / std
+        normalized["spacecraft"] = spacecraft.loc[mask]
+        x_name, y_name = filenames[split_name]
+        normalized.to_pickle(channel_dir / x_name)
+        target.loc[mask].to_pickle(channel_dir / y_name)
+        print(f"Channel {channel} {split_name}: {len(normalized):,} rows")
+
+    norm_params = {"mean": mean, "std": std}
+    pd.to_pickle(norm_params, channel_dir / "norm_params.pkl")
+
+    print(f"Wrote {channel_name} files to {channel_dir}")
+
+
+def preprocess(input_path=DEFAULT_INPUT, output_dir=DEFAULT_OUTPUT, channel=-1,
+               interpolate_limit=2):
+    df = load_master_dataset(input_path)
+    df = interpolate_short_gaps(df, interpolate_limit)
+    channels = CHANNELS if channel == -1 else {channel: CHANNELS[channel]}
+    for channel_number in channels:
+        prepare_channel(df, channel_number, output_dir)
+
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Train Models")
-    parser.add_argument("--channel", type=int, default=-1)
+    parser = argparse.ArgumentParser(description="Prepare master_dataset.pkl for model training")
+    parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
+    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--channel", type=int, choices=[-1, *CHANNELS], default=-1)
+    parser.add_argument(
+        "--interpolate-limit",
+        type=int,
+        default=2,
+        help="Maximum number of missing 5-minute samples to interpolate (default: 2)",
+    )
+    return parser.parse_args()
 
-    args, remaining_args = parser.parse_known_args()
-    assert remaining_args == [], remaining_args
-    
-    assert args.channel in [-1, *channels.keys()], "Invalid channel number"
-    return args
 
 if __name__ == "__main__":
-    
     args = parse_args()
-    
-    os.makedirs(output_dir, exist_ok=True)
-    if os.path.exists(EXTRACT_DIR):
-        print("extract dir already exists, skipping extraction")
-    else:
-        extract(args)
-    preprocess(args)
+    preprocess(args.input, args.output_dir, args.channel, args.interpolate_limit)
